@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess as sp
 import sys
@@ -82,6 +83,17 @@ def operation_cost(op: Operation) -> int:
             return 1
 
 
+class _SkipRule(Exception):
+    """Raised when a candidate rewrite is outside the rule subset.
+
+    Two unrelated callers raise it: `RewriteRule.__init__` when
+    `permute_parameters_to_match` returns `None` (some legitimately
+    synthesised rules trip this), and `RewriteRule.to_record` when a
+    rewrite uses an op outside CertRL's pattern language. The caller
+    `main()` catches both and skips the rule rather than aborting.
+    """
+
+
 class RewriteRule:
     __slots__ = ("_lhs", "_rhs")
 
@@ -91,7 +103,8 @@ class RewriteRule:
     def __init__(self, lhs: Pattern, rhs: Pattern):
         ordered_lhs = next(iter(lhs.ordered_patterns()))
         ordered_rhs = rhs.permute_parameters_to_match(ordered_lhs)
-        assert ordered_rhs is not None
+        if ordered_rhs is None:
+            raise _SkipRule()
         self._lhs = ordered_lhs
         self._rhs = ordered_rhs
 
@@ -123,8 +136,195 @@ class RewriteRule:
 
         return pattern
 
+    def to_record(self) -> dict[str, object]:
+        """Typed JSON record consumable by CertRL without a text round-trip.
+
+        Walks the lhs/rhs `FuncOp`s directly using xDSL ops, never strings.
+        Returns either a supported record
+            {"lhs": tree, "rhs": tree, "bitwidth": N, "precond": []}
+        or a skipped one
+            {"skipped": True, "reason": "..."}.
+
+        Tree shape mirrors CertRL's `PatternExpr` JSON:
+          - `{"var": "<name>"}` for free arguments
+          - `{"const": {"bw": W, "value": V}}` for constants
+          - `{"op": "arith.<suffix>", "args": [...]}` for binops
+        """
+        try:
+            lhs_tree, lhs_bw = _funcop_to_record(
+                self._lhs.ordered_func  # pyright: ignore[reportPrivateUsage]
+            )
+            rhs_tree, rhs_bw = _funcop_to_record(
+                self._rhs.ordered_func  # pyright: ignore[reportPrivateUsage]
+            )
+        except _SkipRule as exc:
+            return {"skipped": True, "reason": str(exc) or "unsupported"}
+        if lhs_bw != rhs_bw:
+            return {
+                "skipped": True,
+                "reason": f"bitwidth mismatch lhs=i{lhs_bw} rhs=i{rhs_bw}",
+            }
+        return {
+            "lhs": lhs_tree,
+            "rhs": rhs_tree,
+            "bitwidth": lhs_bw,
+            "precond": [],
+        }
+
     def __str__(self) -> str:
         return f"{self._lhs} ⇝ {self._rhs}"
+
+
+# CertRL's `LLVM.Int.*`-backed arith ops: each maps to a deterministic
+# `LLVM.Int.<fn>` denotation closable by `arith_identity_close`. Anything
+# outside this set is `_SkipRule`d (recorded with a reason so the consumer
+# can show drop accounting, not silently lose rules).
+#
+# Kept in sync with `cert_rl.translator.lean_emit._OP_DENOTE`. veir's
+# `LLVM.Int` doesn't yet carry `max`/`min`/`floordiv`/`ceildiv` functions,
+# so those `arith` ops would land as untrusted-experimental at best; we
+# skip them here for clarity rather than emit half-bakeable rules.
+_SUPPORTED_BINOPS: frozenset[str] = frozenset(
+    {
+        "arith.addi",
+        "arith.subi",
+        "arith.muli",
+        "arith.andi",
+        "arith.ori",
+        "arith.xori",
+        "arith.divsi",
+        "arith.divui",
+        "arith.remsi",
+        "arith.remui",
+        "arith.shli",
+        "arith.shrsi",
+        "arith.shrui",
+    }
+)
+
+
+def _has_nontrivial_overflow(op: object) -> bool:
+    """`addi`/`subi`/`muli` carry an `overflowFlags` attribute; `none` is
+    the default (wrapping semantics CertRL's `LLVM.Int.add` already
+    captures). `nsw`/`nuw` strictly refines that (poison on overflow) and
+    is not yet modelled in CertRL's pattern language — skip the rule
+    rather than widen unsoundly."""
+    props = getattr(op, "properties", None)
+    if not props:
+        return False
+    flag = props.get("overflowFlags") if hasattr(props, "get") else None
+    if flag is None:
+        return False
+    return "none" not in str(flag)
+
+
+def _int_value_of(attr: object) -> int:
+    """Pull a plain Python `int` out of an `IntegerAttr`/`BoolAttr`.
+
+    Handles numeric and `true`/`false` spellings; raises `_SkipRule` if
+    the constant is non-integer (float, symbolic, …).
+    """
+    value_obj = getattr(attr, "value", None)
+    if value_obj is not None and hasattr(value_obj, "data"):
+        try:
+            return int(value_obj.data)
+        except (TypeError, ValueError):
+            pass
+    text = str(attr).strip()
+    if text in ("true", "True"):
+        return 1
+    if text in ("false", "False"):
+        return 0
+    try:
+        return int(text.split(":", 1)[0].strip())
+    except ValueError as exc:
+        raise _SkipRule(f"non-integer constant {text!r}") from exc
+
+
+def _bitwidth_of(typ: object) -> int:
+    """Extract the `i<N>` width from an `IntegerType`; `_SkipRule` else."""
+    width = getattr(typ, "width", None)
+    if width is not None and hasattr(width, "data"):
+        return int(width.data)
+    text = str(typ).strip()
+    if text.startswith("i"):
+        try:
+            return int(text[1:])
+        except ValueError:
+            pass
+    raise _SkipRule(f"non-integer type {text!r}")
+
+
+def _funcop_to_record(func: object) -> tuple[dict[str, object], int]:
+    """Walk a `func.func`'s typed SSA chain → result tree + bitwidth.
+
+    Arguments → `Var`; `arith.constant` → `Const`; supported binop → `App`
+    with operands inlined by lookup; anything else `_SkipRule`s. The
+    result is whichever tree is bound to the value returned by the (sole)
+    `func.return`.
+    """
+    body = getattr(func, "body", None)
+    if body is None or len(body.blocks) != 1:
+        raise _SkipRule("expected a single-block func.func")
+    block = body.block
+
+    arg_types = [arg.type for arg in block.args]
+    widths = {_bitwidth_of(t) for t in arg_types}
+    if not widths:
+        function_type = getattr(func, "function_type", None)
+        if function_type is None or not function_type.outputs.data:
+            raise _SkipRule("cannot determine bitwidth: no args, no return type")
+        widths = {_bitwidth_of(function_type.outputs.data[0])}
+    if len(widths) != 1:
+        raise _SkipRule(f"mixed bitwidths in arg types: {sorted(widths)}")
+    bw = next(iter(widths))
+
+    bindings: dict[object, dict[str, object]] = {}
+    for i, arg in enumerate(block.args):
+        bindings[arg] = {"var": f"arg{i}"}
+
+    result_value: object | None = None
+    for op in block.ops:
+        name = op.name
+        if name == "arith.constant":
+            props = getattr(op, "properties", None)
+            value_attr = props.get("value") if props and hasattr(props, "get") else None
+            if value_attr is None:
+                attrs = getattr(op, "attributes", {}) or {}
+                value_attr = attrs.get("value") if hasattr(attrs, "get") else None
+            if value_attr is None:
+                raise _SkipRule("arith.constant without value attribute")
+            v = _int_value_of(value_attr)
+            const_bw = _bitwidth_of(op.results[0].type)
+            bindings[op.results[0]] = {"const": {"bw": const_bw, "value": v}}
+            continue
+        if name in _SUPPORTED_BINOPS:
+            if _has_nontrivial_overflow(op):
+                raise _SkipRule(f"non-trivial overflow flags on {name}")
+            if len(op.operands) != 2 or len(op.results) != 1:
+                raise _SkipRule(f"unexpected arity on {name}")
+            sub_bw = _bitwidth_of(op.results[0].type)
+            if sub_bw != bw:
+                raise _SkipRule(f"binop {name} width i{sub_bw} != rule i{bw}")
+            args_trees: list[dict[str, object]] = []
+            for opnd in op.operands:
+                if opnd not in bindings:
+                    raise _SkipRule(f"forward reference at {name}")
+                args_trees.append(bindings[opnd])
+            bindings[op.results[0]] = {"op": name, "args": args_trees}
+            continue
+        if name in ("func.return", "return"):
+            if len(op.operands) != 1:
+                raise _SkipRule(f"unexpected return arity {len(op.operands)}")
+            if op.operands[0] not in bindings:
+                raise _SkipRule("return of unbound value")
+            result_value = op.operands[0]
+            continue
+        raise _SkipRule(f"unsupported op {name}")
+
+    if result_value is None:
+        raise _SkipRule("no return")
+    return bindings[result_value], bw
 
 
 class EnumerationOrder(Enum):
@@ -469,7 +669,12 @@ def main() -> None:
                         illegal_patterns,
                         args.dialect,
                         args.configuration.value,
-                        additional_options=["--constant-kind=none"],
+                        # `none` suppresses every constant-bearing program, so
+                        # `addi x 0` / `muli x 0` etc. — exactly the constant-
+                        # folding identities CertRL cares about — never reach
+                        # the verifier. `constant` is the right setting for
+                        # downstream peephole-style identity discovery.
+                        additional_options=["--constant-kind=constant"],
                     ),
                 ):
                     if args.enumeration_order.phase(pattern) != phase:
@@ -563,11 +768,12 @@ def main() -> None:
                 illegals.extend(new_illegals)
             for _, new_illegal in pruned_refinements:
                 illegals.append(new_illegal)
-            rewrites.extend(
-                RewriteRule(program, canonical)
-                for canonical, bucket in pruned_rewrites.items()
-                for program in bucket
-            )
+            for canonical, bucket in pruned_rewrites.items():
+                for program in bucket:
+                    try:
+                        rewrites.append(RewriteRule(program, canonical))
+                    except _SkipRule:
+                        pass
             pruning_time = round(time.time() - pruning_start, 2)
             print(
                 f"\033[2KRemoved {pruned_count} redundant illegal sub-patterns "
@@ -618,6 +824,19 @@ def main() -> None:
                     f.write(str(rewrite.to_pdl()))
                     f.write("\n")
                 f.write("}")
+
+            # Typed JSON view alongside the PDL/text output. CertRL consumes
+            # this directly via `cert_rl.translator.rewrites_parse` and never
+            # has to re-parse text comment blocks. One record per line:
+            # either `{"lhs": tree, "rhs": tree, "bitwidth": N, "precond": []}`
+            # or `{"skipped": true, "reason": "..."}` for rewrites outside
+            # CertRL's pattern subset.
+            with open(
+                os.path.join(args.out, "rewrites.jsonl"), "w", encoding="UTF-8"
+            ) as f:
+                for rewrite in rewrites:
+                    f.write(json.dumps(rewrite.to_record(), separators=(",", ":")))
+                    f.write("\n")
 
             module = ModuleOp([illegal.func.clone() for illegal in illegals])
             with open(
