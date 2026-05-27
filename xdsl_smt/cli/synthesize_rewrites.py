@@ -19,33 +19,31 @@ from typing import (
 )
 
 from xdsl.context import Context
-from xdsl.ir.core import Operation, SSAValue
-from xdsl.parser import Parser
-from xdsl.printer import Printer
-
-from xdsl_smt.superoptimization.pattern import (
-    Pattern,
-    UnorderedFingerprint,
-    OrderedPattern,
-)
-from xdsl_smt.utils.pdl import func_to_pdl
-from xdsl_smt.superoptimization.program_enumeration import enumerate_programs
-
-from xdsl_smt.dialects import get_all_dialects
-from xdsl_smt.dialects import smt_bitvector_dialect as bv
 from xdsl.dialects import pdl
 from xdsl.dialects.builtin import (
     ModuleOp,
 )
 from xdsl.dialects.func import FuncOp, ReturnOp
+from xdsl.ir.core import Operation, SSAValue
+from xdsl.parser import Parser
+from xdsl.printer import Printer
 
+from xdsl_smt.dialects import get_all_dialects
+from xdsl_smt.dialects import smt_bitvector_dialect as bv
+from xdsl_smt.passes.lower_effects import LowerEffectPass
+from xdsl_smt.passes.lower_pairs import LowerPairs
+from xdsl_smt.passes.lower_to_smt.lower_to_smt import LowerToSMTPass
 from xdsl_smt.passes.lower_to_smt.smt_lowerer_loaders import (
     load_vanilla_semantics_using_control_flow_dialects,
 )
 from xdsl_smt.passes.smt_expand import SMTExpand
-from xdsl_smt.passes.lower_to_smt.lower_to_smt import LowerToSMTPass
-from xdsl_smt.passes.lower_effects import LowerEffectPass
-from xdsl_smt.passes.lower_pairs import LowerPairs
+from xdsl_smt.superoptimization.pattern import (
+    OrderedPattern,
+    Pattern,
+    UnorderedFingerprint,
+)
+from xdsl_smt.superoptimization.program_enumeration import enumerate_programs
+from xdsl_smt.utils.pdl import func_to_pdl
 
 NUM_PROCESSES: int | None = None
 
@@ -145,7 +143,7 @@ class RewriteRule:
         or a skipped one
             {"skipped": True, "reason": "..."}.
 
-        Tree shape mirrors CertRL's `PatternExpr` JSON:
+        Tree shape mirrors CertRL's `GeneralPattern` JSON:
           - `{"var": "<name>"}` for free arguments
           - `{"const": {"bw": W, "value": V}}` for constants
           - `{"op": "arith.<suffix>", "args": [...]}` for binops
